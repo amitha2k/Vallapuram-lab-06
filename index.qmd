@@ -1,0 +1,578 @@
+---
+title: "9041 Lab 6"
+subtitle: "Ordinal logistic regression: does Extraversion predict 'Often feel blue'?"
+author: "Amitha Vallapuram"
+format:
+  html:
+    toc: true
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    html-math-method: katex
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 8
+  fig-height: 4.4
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(tidyverse)
+library(psych)
+library(ordinal)
+library(readxl)
+library(ggeffects)
+library(broom)
+library(gt)
+
+```
+
+# 1. Question and Predictions
+
+The `bfi` data contain 25 personality items from 2,800 people, five items per Big Five trait. Each item is answered on a 6-point scale from *Very inaccurate* to *Very accurate*.
+
+The **outcome** is one Neuroticism item, **N4, "Often feel blue."** The **predictor** is a person's **Extraversion subscale score**, the mean of E1 to E5 with E1 ("Don't talk a lot") and E2 ("Find it difficult to approach others") reverse-keyed.
+
+I predict that more extraverted people will be less likely to report often feeling blue. Extraversion involves sociability and positive emotion, and people who seek out social contact are likely to have more support and more positive experiences that protect against low mood.
+
+## Load and inspect the data
+
+```{r}
+#| echo: false
+
+data <- read_excel("./bfi.xlsx")
+
+data<- data|>
+  mutate_at(2:26, as.integer)
+
+# Check the data
+#head(data)
+```
+
+## Data preparation
+
+```{r}
+#| echo: FALSE
+
+# Labels for the six response options, from lowest to highest
+n_levels <- c("Very inaccurate", "Moderately inaccurate", "Slightly inaccurate",
+              "Slightly accurate", "Moderately accurate", "Very accurate")
+
+# Scoring keys with reverse-keyed items
+keys <- list(
+  Agreeableness     = c("-A1", "A2", "A3", "A4", "A5"),
+  Conscientiousness = c("C1", "C2", "C3", "-C4", "-C5"),
+  Extraversion      = c("-E1", "-E2", "E3", "E4", "E5"),
+  Neuroticism       = c("N1", "N2", "N3", "N4", "N5"),
+  Openness          = c("O1", "-O2", "O3", "O4", "-O5")
+)
+
+scores<-scoreItems(keys, data, totals = F, min=1, max=6)
+
+scores_df<- scores$scores
+
+# Mutate data to include the ordered outcome, an unordered outcome, and the predictor (raw and centred)
+data <- data |>
+  select(N4) |>
+  bind_cols(as_tibble(scores_df)) |>
+  mutate(
+    N4 = factor(N4, levels = 1:6, labels = n_levels, ordered = TRUE),   # The ordered outcome
+    highest = factor(names(keys)[max.col(scores_df, ties.method = "first")]),  # Unordered outcome:highest-scoring trait
+    extra = Extraversion
+  ) |>
+  drop_na(N4, extra, highest) |>
+  mutate(extra_c = extra - mean(extra))  # Centre AFTER dropping missing cases
+
+extra_bar <- mean(data$extra)
+```
+
+After removing cases with a missing response to N4, `r format(nrow(data), big.mark = ",")` people were analysed. Extraversion was scored with `scoreItems()` as the mean of the five Extraversion items (E1 and E2 reverse-keyed), so it ranges from 1 to 6. Before centring, the mean Extraversion score was `r round(extra_bar, 2)`.
+
+# 2. Look at the outcomes first
+
+## 2.1 The ordered outcome
+
+```{r, n4 counts}
+#| echo: FALSE
+
+# Count how many people chose each response option for N4.
+n4_counts <- data |>
+  count(N4) |>
+  # p is the proportion of the sample in each category, P(Y = j).
+  mutate(p = n / sum(n))
+```
+
+Check that no category is empty or very sparse.
+
+```{r}
+#| echo: FALSE
+
+n4_counts |>
+  gt() |>
+  cols_label(N4 = "Response to N4", n = "n", p = "Proportion") |>
+  fmt_number(columns = p, decimals = 3)
+```
+
+Every category has plenty of responses (the smallest, *`r as.character(n4_counts$N4[which.min(n4_counts$n)])`*, has `r min(n4_counts$n)`), so no category is empty or sparse and each threshold can be estimated without collapsing categories.
+
+This can be displayed graphically:
+
+```{r, n4 bar graph}
+#| echo: FALSE
+#plot the counts
+plot_n4 <- ggplot(n4_counts, aes(x = N4, y = n, fill = N4)) +
+  geom_col(width = 0.7) +
+  scale_x_discrete(labels = scales::label_wrap(12)) +
+  labs(title = "Six ordered categories: 'Often feel blue'",
+       x = NULL, y = "People") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| echo: FALSE
+plot_n4
+```
+
+## 2.2 How the predictor relates to the responses
+
+We can also visualize how the predictor relates to the responses, seeing how each person's Extraversion score relates to their N4 response. Because many people have the same Extraversion score and the same N4 response, we use *`geom_jitter`* to spread out the overlapping points.
+
+```{r, jitter plot}
+#| echo: FALSE
+
+plot_jitter<-ggplot(data, aes(extra, as.numeric(N4), colour = N4)) +
+  geom_jitter(width = 0.05, height = 0.15, alpha = 0.25, size = 1.4) +
+  scale_y_continuous(breaks = 1:6, labels = n_levels) +
+  labs(title = "Higher Extraversion, lower 'feel blue' responses, with lots of overlap",
+       x = "Extraversion (subscale mean, 1-6)", y = NULL) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| echo: FALSE
+
+plot_jitter
+```
+
+People with higher Extraversion scores tend to sit lower on the scale, with more *inaccurate* responses to "Often feel blue," while the *accurate* responses are more common among less extraverted people. The overlap is large, though: every response option is chosen across most of the Extraversion range. The outcome takes only six values. A good model should predict a probability for each of those six categories, not a specific decimal average such as 3.4, which is not an option anyone can choose.
+
+## 2.3 An unordered outcome
+
+Each person's **dominant trait** (their highest of the five subscale scores) is a set of categories with **no built-in order**. Being highest on Openness is not "more" than being highest on Extraversion; the traits are simply different. An outcome like this requires a baseline-category (multinomial) model, such as `nnet::multinom()`, rather than `clm()`, which assumes the categories fall along a single ordered scale.
+
+Here we can see how many people have each trait as their highest.
+
+```{r}
+#| echo: FALSE
+
+ordered_dat <- data |>
+  count(highest) |>
+  mutate(highest = fct_reorder(highest, n)) # fct_reorder() sorts the bars by size
+
+#plot the unordered outcome
+unordered_plot <- ggplot(ordered_dat, aes(highest, n)) +
+  geom_col(width = 0.65, fill = "maroon") +
+  coord_flip() +
+  labs(title = "Dominant trait: five categories with no order",
+       x = NULL, y = "People") +
+  theme_minimal()
+```
+
+```{r}
+#| echo: FALSE
+
+unordered_plot
+```
+
+# 3. Cumulative probabilities
+
+## 3.1 The cumulative table
+
+```{r, cumulative prob table}
+#| echo: FALSE
+
+obs_tab <- data |>
+  count(N4) |>
+  mutate(
+    Probability = n / sum(n),
+    CumulativeProbability = cumsum(Probability), #cumsum() is a running total, adding each category's proportion to all the ones below it
+    #if_else() leaves the top category blank (NA), because P(above) = 0 there
+    CumulativeOdds = if_else(CumulativeProbability < 1,
+                             CumulativeProbability / (1 - CumulativeProbability), NA_real_),
+    Cumulative_Logodds = if_else(CumulativeProbability < 1,
+                                 qlogis(CumulativeProbability), NA_real_)   # qlogis() turns a probability into log-odds
+
+  )
+
+# create a clean table with gt
+obs_tab |>
+  gt() |>
+  cols_label(
+    N4 = "Category in N4 (j)",
+    n = "n",
+    Probability = "P(Y = j)",
+    CumulativeProbability = "P(Y ≤ j)",
+    CumulativeOdds = "Odds of ≤ j",
+    Cumulative_Logodds = "Log-odds of ≤ j"
+  ) |>
+  fmt_number(columns = c(Probability, CumulativeProbability), decimals = 3) |>
+  fmt_number(columns = c(CumulativeOdds, Cumulative_Logodds), decimals = 2) |>
+  sub_missing(missing_text = "—")
+
+```
+
+## 3.2 Explaining the table
+
+A cumulative probability is the probability of responding **with a specific response category (*j*) or lower**. With six categories there are only five cumulative probabilities to model, because the cumulative probability of the sixth category (*Very accurate*) is always 100%: everyone responds at or below the top category, so there is nothing left to estimate. For the same reason, the odds are undefined for the last category. The odds divide P(Y ≤ j) by P(Y \> j), and for the top category P(Y \> j) is 0, so the division is impossible.
+
+Each cumulative probability splits the scale in two, as at or below *j* versus above *j*. This becomes a binary outcome which we can model using logit as our link function. The ordinal model does this at every threshold at once, and the order of the categories is built in.
+
+# 4. Cumulative logit models
+
+## 4.1 Why an ordinal model?
+
+N4 is a single Likert item with six ordered response options. The options have a clear order, from *Very inaccurate* to *Very accurate*, but the distances between them are not known to be equal, so treating the responses as an interval-scaled score (1 to 6) and fitting a linear model would assume spacing that the scale does not have, and could predict impossible values such as 3.4 or 7. Treating the responses as unordered categories would throw away the information that they are ordered. An ordinal (cumulative logit) model respects both features: it uses the order of the categories, makes no assumption about the spacing between them, and predicts a probability for each response option.
+
+## 4.2 Estimating the models
+
+We **centred** Extraversion earlier, so that the thresholds describe a person of average Extraversion (`r round(extra_bar, 2)`), rather than an impossible person scoring 0 on a 1-6 scale. Centring changes the thresholds but **not** the slope.
+
+When reading the `summary()` output, the **thresholds** are the points at which a response moved from one category to the next. **Coefficients** are the **slopes** which represent the effect of Extraversion on the latent logit scale.
+
+```{r, modelling with a centred predictor}
+#| echo: FALSE
+
+# Null model: thresholds only, no predictors
+null <- clm(N4 ~ 1, data = data)
+
+# One-predictor model
+one_pred <- clm(N4 ~ extra_c, data = data)
+
+summary(one_pred)
+```
+
+```{r, saving elements for inline code}
+#| echo: FALSE
+
+
+# coef() lists every estimate in the model: the 5 thresholds first, then the slope.
+coef(one_pred)
+
+# The slope for Extraversion, pulled out by name
+b <- coef(one_pred)[["extra_c"]]
+
+# The five thresholds are the first five estimates
+th <- coef(one_pred)[1:5]
+
+# Category probabilities for a person of average Extraversion (extra_c = 0).
+# plogis() turns log-odds into a probability, so plogis(th) gives P(Y <= j).
+cum_avg <- plogis(th)
+
+# Category probabilities for a person of average Extraversion (extra_c = 0).
+# cumulative probabilities. Writing them out one at a time:
+cat_p <- c(cum_avg[1] - 0,          # Very inaccurate
+           cum_avg[2] - cum_avg[1], # Moderately inaccurate
+           cum_avg[3] - cum_avg[2], # Slightly inaccurate
+           cum_avg[4] - cum_avg[3], # Slightly accurate
+           cum_avg[5] - cum_avg[4], # Moderately accurate
+           1 - cum_avg[5])          # Very accurate
+
+# tidy() (broom package) turns the model output into a data frame.
+#   conf.int = TRUE      -> add 95% confidence intervals
+#   exponentiate = TRUE  -> report odds ratios (e^beta) instead of log-odds
+# filter(coef.type == "location") keeps the slope and drops the thresholds.
+or_tab <- tidy(one_pred, conf.int = TRUE, exponentiate = TRUE) |>
+  filter(coef.type == "location")
+```
+
+The estimated slope is beta = `r round(b, 3)`, so higher Extraversion **raises** the log-odds of being at or below each threshold, which shifts responses toward the **lower** ("inaccurate") categories.
+
+## 4.3 What the centred thresholds mean
+
+```{r}
+#| echo: FALSE
+
+# plogis() turns a log-odds into a probability.
+
+tibble(
+  Category = n_levels,
+  theta = c(th, NA),
+  cum = c(plogis(th), 1),
+  cat_p = diff(c(0, plogis(th), 1))
+) |>
+  gt() |>
+  cols_label(
+    theta = "Threshold above category",
+    cum = "P(Y ≤ j)",
+    cat_p = "P(Y = j)"
+  ) |>
+  fmt_number(columns = theta, decimals = 2) |>
+  fmt_number(columns = c(cum, cat_p), decimals = 2) |>
+  sub_missing(missing_text = "—")
+
+```
+
+Centring makes the thresholds interpretable because each threshold describes the cumulative log-odds for a person whose predictor value is 0. With raw Extraversion, 0 would be a score nobody can have on a 1-6 scale; after centring, 0 is the average score, so the thresholds describe a typical person. Centring does not change the slope, because subtracting the same constant from every score shifts all scores equally without changing how far apart people are, so a one-point difference in Extraversion still means the same thing.
+
+Apply `plogis()` to each threshold to get a cumulative probability, then take differences. For a person of average Extraversion, the most likely response is *`r n_levels[which.max(cat_p)]`* (`r round(max(cat_p), 2)`). Their probability of endorsing the item at all, that is, responding *Slightly accurate* or higher, is `r round(100 * (1 - cum_avg[3]))`%.
+
+## 4.4 Checking the null model
+
+The null model has thresholds only. With no predictors, its thresholds reproduce the observed cumulative log-odds from Section 3 exactly:
+
+```{r}
+#| echo: FALSE
+
+# View thresholds produced, and how they are the same as the cumulative log-odds
+coef(null)
+obs_tab$Cumulative_Logodds[1:5]
+```
+
+This happens because, with no predictors, the only thing the model can do is describe the overall distribution of responses, and the best-fitting thresholds are simply the observed cumulative log-odds. Once a predictor is added, the thresholds become *conditional* on it (here, describing an average-Extraversion person), so they no longer match the raw proportions of the whole sample.
+
+# 5. Comparing and selecting a model
+
+## 5.1 Null model versus one-predictor model
+
+Now we compare the two nested models with a likelihood ratio test (LRT) and AIC:
+
+```{r, LRT}
+#| echo: FALSE
+
+# anova() on two clm models gives an LRT
+lrt <- anova(null, one_pred)
+lrt
+```
+
+```{r, AIC}
+#| echo: FALSE
+
+# logLik() and AIC() pull the fit statistics from each model.
+# length(coef(...)) counts the estimated parameters.
+tibble(
+  Model = c("Null", "Extraversion"),
+  Parameters = c(length(coef(null)), length(coef(one_pred))),
+  logLik = c(logLik(null), logLik(one_pred)),
+  AIC = c(AIC(null), AIC(one_pred))
+) |>
+  mutate(`ΔAIC` = AIC - min(AIC)) |>
+  gt() |>
+  fmt_number(columns = c(logLik, AIC, `ΔAIC`), decimals = 1)
+```
+
+```{r, lrt aic values for inline coding}
+#| echo: FALSE
+
+# The LRT table has one row per model; row 2 holds the test results.
+# $ pulls out a column by name.
+lr_stat <- lrt$LR.stat[2]
+lr_df <- lrt$df[2]
+lr_p <- lrt$`Pr(>Chisq)`[2]
+d_aic <- AIC(null) - AIC(one_pred)
+```
+
+Adding Extraversion improved fit significantly over the null model, χ²(`r lr_df`) = `r round(lr_stat, 2)`, *p* `r ifelse(lr_p < .001, "< .001", paste0("= ", round(lr_p, 3)))`. The test asks whether letting the responses depend on Extraversion fits the data better than assuming everyone has the same distribution of responses, and the answer is clearly yes. AIC agrees with the likelihood ratio test: the Extraversion model is preferred by a wide margin (ΔAIC = `r sprintf("%.1f", d_aic)`). I therefore selected the one-predictor model (M1).
+
+## 5.2 Interpreting the slope on the latent scale
+
+The slope, beta = `r round(b, 3)`, is on the latent logit scale. A one-point increase in Extraversion moves a person's latent "feeling blue" as reflected by N4 down by `r round(abs(b), 3)`. The middle categories are each about `r round(mean(diff(th)[2:3]), 3)` units wide on that scale, so one point of Extraversion shifts someone by roughly `r round(100 * abs(b) / mean(diff(th)[2:3]))`% of a category.
+
+# 6. Checking proportional odds
+
+## 6.1 Testing proportional odds
+
+The model assumes one shared slope across all five thresholds. `nominal_test()` checks this by fitting a second model in which Extraversion gets a separate slope at each threshold: a different push at each gap. A likelihood ratio test then compares the two models. If giving Extraversion five pushes doesn't fit significantly better than one, the shared slope is enough and the proportional odds assumption holds.
+
+```{r, nominal test}
+#| echo: FALSE
+
+nt <- nominal_test(one_pred)
+nt
+```
+
+```{r, nominal values for inline}
+#| echo: FALSE
+
+# nt is a table: pick out [row, column] by name
+
+nt_lrt <- nt["extra_c", "LRT"]
+nt_df <- nt["extra_c", "Df"]
+nt_p <- nt["extra_c", "Pr(>Chi)"]
+```
+
+The test is **not** significant, χ²(`r nt_df`) = `r round(nt_lrt, 2)`, *p* = `r round(nt_p, 3)`.
+
+## 6.2 Partial proportional odds model
+
+The proportional odds assumption is supported for Extraversion: separate slopes at each threshold did not fit significantly better than a single shared slope, so a partial proportional-odds model was not needed and the proportional-odds model (M1) is retained.
+
+If this test was significant, we should use a partial proportional-odds model as seen below, and report this alongside the main model. We fit it here only so the threshold-specific odds ratios can be shown in the coefficient plot in Section 7.4.
+
+```{r, nominal fit model}
+#| echo: FALSE
+
+#fit this model
+m_nom <- clm(N4 ~ 1, nominal = ~ extra_c, data = data)
+
+#compare the two models to see which has superior fit (commented out for now)
+#anova(one_pred, m_nom)
+```
+
+```{r, nominal coefficients for inline}
+#| echo: FALSE
+
+# Look at the estimates: the first 5 are the thresholds,
+# and estimates 6 to 10 are the five Extraversion slopes (one per threshold).
+coef(m_nom)
+
+# The five threshold-specific slopes
+nom_est <- coef(m_nom)[6:10]
+
+# Their standard errors. vcov() gives the variance-covariance matrix of the
+# estimates; diag() takes its diagonal (the variances), and sqrt() turns
+# variances into standard errors.
+nom_se <- sqrt(diag(vcov(m_nom)))[6:10]
+
+threshold_or <- tibble(
+  Threshold = c("Very inaccurate | Moderately inaccurate",
+                "Moderately inaccurate | Slightly inaccurate",
+                "Slightly inaccurate | Slightly accurate",
+                "Slightly accurate | Moderately accurate",
+                "Moderately accurate | Very accurate"),
+  Estimate = nom_est,
+  SE = nom_se,
+  OR = exp(-Estimate),
+  low = exp(-(Estimate + 1.96 * SE)),
+  high = exp(-(Estimate - 1.96 * SE))
+)
+```
+
+# 7. Interpreting the results
+
+## 7.1 Interpreting the odds ratio
+
+```{r, interpret odds ratio}
+#| echo: false
+
+or_tab <- tidy(one_pred, conf.int = TRUE, exponentiate = TRUE) |>
+  filter(coef.type == "location")
+```
+
+**Extraversion:** e\^beta = `r round(or_tab$estimate, 2)`, 95% CI \[`r round(or_tab$conf.low, 2)`, `r round(or_tab$conf.high, 2)`\], *p* `r ifelse(or_tab$p.value < .001, "< .001", paste0("= ", round(or_tab$p.value, 3)))`. Each one-point increase in Extraversion multiplies the odds of responding **above any threshold** (for example, "Slightly accurate or higher" versus lower) by `r round(or_tab$estimate, 2)`. That is a **`r round(100 * (1 - or_tab$estimate))`% decrease** in those odds: more extraverted people are less likely to say they often feel blue.
+
+## 7.2 Translating the odds ratio into probabilities
+
+An odds ratio is not a change in the number of categories, and it is not a ratio of probabilities. The table below translates it into probabilities. It uses the threshold between *Slightly inaccurate* and *Slightly accurate*, so it shows the probability of endorsing the item at all:
+
+```{r, converting the OR to probabilities}
+#| echo: FALSE
+
+# We use the threshold between "Slightly inaccurate" and "Slightly accurate",
+# which is the 3rd threshold: th[3].
+# Because the model used centred Extraversion, we subtract extra_bar
+# from each raw score first.
+# The model gives log-odds of being AT OR BELOW the threshold:
+#   log-odds = threshold - slope * extra_c
+
+# Extraversion = 3
+logodds_3 <- th[3] - b * (3 - extra_bar)   # log-odds of at or below
+prob_3    <- 1 - plogis(logodds_3)         # plogis() -> probability; 1 - it = P(above)
+odds_3    <- prob_3 / (1 - prob_3)         # odds of being above
+
+# Extraversion = 4
+logodds_4 <- th[3] - b * (4 - extra_bar)
+prob_4    <- 1 - plogis(logodds_4)
+odds_4    <- prob_4 / (1 - prob_4)
+
+# Extraversion = 5
+logodds_5 <- th[3] - b * (5 - extra_bar)
+prob_5    <- 1 - plogis(logodds_5)
+odds_5    <- prob_5 / (1 - prob_5)
+
+# Extraversion = 6
+logodds_6 <- th[3] - b * (6 - extra_bar)
+prob_6    <- 1 - plogis(logodds_6)
+odds_6    <- prob_6 / (1 - prob_6)
+
+prob_tab <- tibble(
+  Extraversion = c(3, 4, 5, 6),
+  Prob = c(prob_3, prob_4, prob_5, prob_6),
+  Odds = c(odds_3, odds_4, odds_5, odds_6)
+)
+
+prob_tab |>
+  gt() |>
+  cols_label(Prob = "P(Slightly accurate or higher)") |>
+  fmt_number(columns = c(Prob, Odds), decimals = 2)
+```
+
+Each one-point step multiplies the odds by the same factor: `r round(prob_tab$Odds[2] / prob_tab$Odds[1], 2)` from 3 to 4, `r round(prob_tab$Odds[3] / prob_tab$Odds[2], 2)` from 4 to 5, and `r round(prob_tab$Odds[4] / prob_tab$Odds[3], 2)` from 5 to 6, which is the OR. The **probability**, however, falls by `r round(prob_tab$Prob[1] - prob_tab$Prob[2], 2)` from 3 to 4 but by only `r round(prob_tab$Prob[3] - prob_tab$Prob[4], 2)` from 5 to 6. This happens because odds and probabilities are related by an S-shaped curve: the same proportional change in the odds moves the probability a lot when it is near the middle (around .50) and only a little when it is already close to 0. A constant odds ratio therefore implies different probability changes depending on where you start, which is why we also plot predicted probabilities.
+
+## 7.3 Predicted category probabilities
+
+```{r, pred}
+#| echo: FALSE
+
+# ggpredict() returns one row per Extraversion value x response category.
+pred <- ggpredict(one_pred, terms = "extra_c [all]")
+```
+
+```{r, stacked plot}
+#| echo: FALSE
+
+pred |>
+  as.data.frame() |>
+  mutate(
+    response.level = factor(response.level,
+                            levels = unique(response.level),
+                            labels = n_levels),
+    extra = x + extra_bar
+  ) |>
+  ggplot(aes(extra, predicted, fill = response.level)) +
+  geom_area(position = "stack") +
+  scale_y_continuous(labels = scales::percent) +
+  guides(fill = guide_legend(nrow = 2)) +
+  labs(title = "Predicted probability of each response to N4: 'Often feel blue'",
+       x = "Extraversion (subscale mean)",
+       y = "Predicted probability", fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+At low Extraversion, much of the probability sits in the "accurate" categories. As Extraversion rises, it moves toward *Very inaccurate* and *Moderately inaccurate*, so highly extraverted people are most likely to say that often feeling blue does not describe them. At every value of Extraversion, the six probabilities sum to 1, which is why the stack always reaches 100%.
+
+## 7.4 Coefficient plot of cumulative odds ratios
+
+The plot shows the shared proportional-odds OR alongside the threshold-specific ORs from Section 6, so it also works as a visual check of proportional odds.
+
+```{r, OR plot}
+#| echo: FALSE
+
+bind_rows(
+  tibble(Threshold = "Shared (proportional odds)", OR = or_tab$estimate,
+         low = or_tab$conf.low, high = or_tab$conf.high, type = "Shared"),
+  threshold_or |> transmute(Threshold, OR, low, high, type = "Threshold-specific")
+) |>
+  mutate(Threshold = fct_rev(fct_inorder(Threshold))) |>   # keep thresholds in order, top to bottom
+  ggplot(aes(OR, Threshold, colour = type)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +  # OR = 1 means no effect
+  geom_pointrange(aes(xmin = low, xmax = high)) +
+  labs(title = "Cumulative odds ratios per point of Extraversion",
+       x = "Odds ratio (responding above the threshold)", y = NULL, colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Every interval sits well below 1 (the dashed line), so at every threshold more extraverted people are less likely to give a higher response to "Often feel blue." The threshold-specific estimates also cluster around the shared estimate, with overlapping intervals, which is what proportional odds implies and agrees with the non-significant `nominal_test()`.
+
+# 8. Results
+
+We fit a cumulative logit (proportional-odds) model predicting responses to the Neuroticism item "Often feel blue" (N4) from mean-centred Extraversion, scored as the mean of the five Extraversion items (*N* = `r format(nrow(data), big.mark = ",")`). No response category was sparse (smallest *n* = `r min(n4_counts$n)`), so no categories were collapsed. Extraversion improved fit over a null model, χ²(`r lr_df`) = `r round(lr_stat, 2)`, *p* `r ifelse(lr_p < .001, "< .001", paste0("= ", round(lr_p, 3)))`, ΔAIC = `r sprintf("%.1f", d_aic)`. As predicted, more extraverted people were less likely to endorse the item, OR = `r round(or_tab$estimate, 2)`, 95% CI \[`r round(or_tab$conf.low, 2)`, `r round(or_tab$conf.high, 2)`\], *p* `r ifelse(or_tab$p.value < .001, "< .001", paste0("= ", round(or_tab$p.value, 3)))`: each one-point increase in Extraversion lowered the odds of a higher response by about `r round(100 * (1 - or_tab$estimate))`%.
+
+The proportional-odds assumption held, χ²(`r nt_df`) = `r round(nt_lrt, 2)`, *p* = `r round(nt_p, 3)`, so a partial proportional-odds model was not needed. The predicted probability of endorsing the item (*Slightly accurate* or higher) fell from `r round(prob_tab$Prob[1], 2)` at an Extraversion score of 3 to `r round(prob_tab$Prob[4], 2)` at a score of 6 (see the stacked probability plot in Section 7.3). These results support the prediction that more extraverted people are less likely to report often feeling blue.
